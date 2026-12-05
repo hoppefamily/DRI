@@ -16,7 +16,7 @@ class DRISnapshot:
     """A DRI regime snapshot at a point in time."""
     asof_date: date
     median_effective_exposure: float
-    median_delta: float
+    median_delta: float            # 0-1 scale, like the exposure (-0.15 = 15 points down)
     dispersion: float              # stddev
     dispersion_spread: float       # max - min (robustness check)
     regime_state: str              # RegimeState enum value
@@ -47,15 +47,19 @@ class DRIAggregator:
         """
         Compute median of delta_exposure across panel members.
 
+        A reading's delta_exposure is in exposure-index points (0-100 scale).
+        The median is returned on the 0-1 scale that median_effective_exposure
+        and the regime thresholds (fast_contraction_delta) use.
+
         Returns:
-            Median delta exposure
+            Median delta exposure (0-1 scale)
         """
         deltas = [r.delta_exposure for r in readings]
         # Filter out NaN values (first readings)
         deltas = [d for d in deltas if not np.isnan(d)]
         if not deltas:
             return 0.0
-        return float(np.median(deltas))
+        return float(np.median(deltas)) / 100.0
 
     def compute_dispersion(self, readings: List[SensorReading]) -> tuple:
         """

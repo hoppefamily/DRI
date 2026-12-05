@@ -1,6 +1,7 @@
 """Storage layer for DRI data."""
 import logging
 from dataclasses import asdict
+from datetime import date
 from pathlib import Path
 from typing import List, Optional
 
@@ -201,6 +202,64 @@ class Storage:
 
         return sorted(snapshots, key=lambda s: s.asof_date)
 
+    def load_previous_snapshot(
+        self,
+        before: date,
+        from_s3: bool = False,
+    ) -> Optional[DRISnapshot]:
+        """
+        Load the most recent DRI snapshot dated strictly before ``before``.
+
+        Re-running a date therefore compares against the run before it, not
+        against its own earlier result.
+
+        Args:
+            before: As-of date of the run that needs its predecessor
+            from_s3: If True, fetch the predecessor from S3 first. A CI runner
+                starts with an empty data directory, so without this the
+                pipeline never sees an earlier snapshot.
+
+        Returns:
+            DRISnapshot object or None if there is no earlier snapshot
+        """
+        if from_s3:
+            self._download_previous_snapshot(before)
+
+        earlier = [s for s in self.load_dri_history() if s.asof_date < before]
+        return earlier[-1] if earlier else None
+
+    def _download_previous_snapshot(self, before: date) -> None:
+        """Download the newest S3 snapshot dated before ``before`` into output_dir."""
+        if not self.s3_client:
+            raise RuntimeError(
+                "Previous snapshot requested from S3, but no S3 client is available "
+                "(storage.s3_bucket unset or boto3 not installed)"
+            )
+
+        prefix = f"{self.s3_prefix}/snapshots/"
+        earlier_dates = []
+        paginator = self.s3_client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=self.s3_bucket, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                snapshot_date = date.fromisoformat(
+                    obj["Key"].removeprefix(prefix).removesuffix(".parquet")
+                )
+                if snapshot_date < before:
+                    earlier_dates.append(snapshot_date)
+
+        if not earlier_dates:
+            logger.info(f"No snapshot before {before} in s3://{self.s3_bucket}/{prefix}")
+            return
+
+        latest = max(earlier_dates)
+        local_path = self.output_dir / f"dri_snapshot_{latest}.parquet"
+        self.s3_client.download_file(
+            self.s3_bucket,
+            f"{prefix}{latest}.parquet",
+            str(local_path),
+        )
+        logger.info(f"Downloaded previous snapshot s3://{self.s3_bucket}/{prefix}{latest}.parquet")
+
     def upload_to_s3(self, local_path: Path, s3_key: str):
         """Upload file to S3."""
         if not self.s3_client:
@@ -216,22 +275,6 @@ class Storage:
             logger.info(f"Uploaded to s3://{self.s3_bucket}/{s3_key}")
         except Exception as e:
             logger.error(f"S3 upload failed: {e}")
-
-    def download_from_s3(self, s3_key: str, local_path: Path):
-        """Download file from S3."""
-        if not self.s3_client:
-            logger.warning("S3 client not available, skipping download")
-            return
-
-        try:
-            self.s3_client.download_file(
-                self.s3_bucket,
-                s3_key,
-                str(local_path),
-            )
-            logger.info(f"Downloaded from s3://{self.s3_bucket}/{s3_key}")
-        except Exception as e:
-            logger.error(f"S3 download failed: {e}")
 
     def _deserialize_sensor_readings(self, raw_readings) -> List[SensorReading]:
         """Convert stored sensor readings into SensorReading objects."""

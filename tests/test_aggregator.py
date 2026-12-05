@@ -4,6 +4,7 @@ from datetime import date
 import numpy as np
 import pytest
 from dri.aggregator import DRIAggregator
+from dri.regime import RegimeClassifier, RegimeState
 
 
 def test_compute_median_exposure(test_config, sample_panel_readings):
@@ -23,9 +24,8 @@ def test_compute_median_delta(test_config, sample_panel_readings):
 
     median_delta = aggregator.compute_median_delta(sample_panel_readings)
 
-    # Hand-calculated median of [-3.0, -2.5, -5.0, -1.0]
-    expected = np.median([-3.0, -2.5, -5.0, -1.0])
-    assert median_delta == pytest.approx(expected, abs=0.001)
+    # Median of [-3.0, -2.5, -5.0, -1.0] index points = -2.75 points = -0.0275
+    assert median_delta == pytest.approx(-0.0275, abs=1e-6)
 
 
 def test_compute_dispersion(test_config, sample_panel_readings):
@@ -100,5 +100,21 @@ def test_median_with_nan_deltas(test_config, sample_panel_readings):
     median_delta = aggregator.compute_median_delta(sample_panel_readings)
 
     # Should compute median of remaining non-NaN values
-    expected = np.median([-5.0, -1.0])
-    assert median_delta == pytest.approx(expected, abs=0.001)
+    # Median of [-5.0, -1.0] index points = -3.0 points = -0.03
+    assert median_delta == pytest.approx(-0.03, abs=1e-6)
+
+
+def test_small_index_drop_is_not_fast_contraction(test_config, sample_panel_readings):
+    """A 1-point median drop must not count as the 15% fast contraction."""
+    for reading in sample_panel_readings:
+        reading.delta_exposure = -1.0
+    snapshot = DRIAggregator(test_config).aggregate(sample_panel_readings, date(2026, 12, 5))
+
+    regime = RegimeClassifier(test_config).classify(
+        median_exp=snapshot.median_effective_exposure,
+        median_delta=snapshot.median_delta,
+        dispersion=0.2,
+    )
+
+    assert snapshot.median_delta == pytest.approx(-0.01)
+    assert regime != RegimeState.PANIC_RESET
