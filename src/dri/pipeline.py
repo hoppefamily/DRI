@@ -324,8 +324,19 @@ class DRIPipeline:
         snapshot = self.aggregator.aggregate(readings, asof_date)
 
         # Classify regime
-        prev_snapshot = self.storage.load_dri_snapshot() if not dry_run else None
+        prev_snapshot = (
+            self.storage.load_previous_snapshot(asof_date, from_s3=upload_s3)
+            if not dry_run
+            else None
+        )
         prev_disp = prev_snapshot.dispersion if prev_snapshot else None
+        if prev_snapshot:
+            logger.info(
+                f"Previous snapshot: {prev_snapshot.asof_date}, "
+                f"dispersion={prev_snapshot.dispersion:.3f}"
+            )
+        else:
+            logger.info("No previous snapshot; dispersion trend unavailable")
 
         regime_state = self.classifier.classify(
             median_exp=snapshot.median_effective_exposure,

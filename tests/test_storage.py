@@ -2,9 +2,12 @@
 import copy
 from dataclasses import asdict
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
+import pytest
 
+from dri.aggregator import DRISnapshot
 from dri.sensor import SensorReading
 from dri.storage import Storage
 
@@ -113,3 +116,84 @@ def test_save_sensor_history_returns_none_when_empty(tmp_path, test_config):
     result = storage.save_sensor_history([], "0001536411")
 
     assert result is None
+
+
+def _save_snapshot(storage, asof_date, dispersion):
+    storage.save_dri_snapshot(DRISnapshot(
+        asof_date=asof_date,
+        median_effective_exposure=0.5,
+        median_delta=-0.01,
+        dispersion=dispersion,
+        dispersion_spread=0.3,
+        regime_state="Risk OFF",
+        panel_members=["0001536411"],
+    ))
+
+
+def test_load_previous_snapshot_skips_same_date(tmp_path, test_config):
+    storage = _build_storage(tmp_path, test_config)
+    _save_snapshot(storage, date(2026, 9, 20), 0.105)
+    _save_snapshot(storage, date(2026, 10, 20), 0.080)
+
+    previous = storage.load_previous_snapshot(date(2026, 10, 20))
+
+    assert previous is not None
+    assert previous.asof_date == date(2026, 9, 20)
+    assert previous.dispersion == 0.105
+
+
+def test_load_previous_snapshot_none_without_history(tmp_path, test_config):
+    storage = _build_storage(tmp_path, test_config)
+
+    assert storage.load_previous_snapshot(date(2026, 12, 5)) is None
+
+
+class _FakeS3:
+    """Serves snapshots written by another (CI) run, keyed like save_dri_snapshot."""
+
+    def __init__(self, objects):
+        self.objects = objects
+        self.downloaded = []
+
+    def get_paginator(self, name):
+        assert name == "list_objects_v2"
+        fake = self
+
+        class _Paginator:
+            def paginate(self, Bucket, Prefix):
+                yield {"Contents": [{"Key": k} for k in fake.objects if k.startswith(Prefix)]}
+
+        return _Paginator()
+
+    def download_file(self, bucket, key, filename):
+        self.downloaded.append(key)
+        Path(filename).write_bytes(self.objects[key])
+
+
+def test_load_previous_snapshot_from_s3(tmp_path, test_config):
+    remote = _build_storage(tmp_path / "remote", test_config)
+    _save_snapshot(remote, date(2026, 9, 20), 0.105)
+    _save_snapshot(remote, date(2026, 10, 20), 0.080)
+    _save_snapshot(remote, date(2026, 12, 5), 0.150)
+    fake = _FakeS3({
+        f"dri/snapshots/{d}.parquet": (tmp_path / "remote" / f"dri_snapshot_{d}.parquet").read_bytes()
+        for d in ("2026-09-20", "2026-10-20", "2026-12-05")
+    })
+
+    config = copy.deepcopy(test_config)
+    config["storage"]["s3_bucket"] = "bucket"
+    storage = _build_storage(tmp_path / "runner", config)
+    storage._s3_client = fake
+
+    previous = storage.load_previous_snapshot(date(2026, 12, 5), from_s3=True)
+
+    assert fake.downloaded == ["dri/snapshots/2026-10-20.parquet"]
+    assert previous.asof_date == date(2026, 10, 20)
+    assert previous.dispersion == 0.080
+
+
+def test_load_previous_snapshot_from_s3_requires_client(tmp_path, test_config):
+    storage = _build_storage(tmp_path, test_config)
+
+    with pytest.raises(RuntimeError, match="no S3 client"):
+        storage.load_previous_snapshot(date(2026, 12, 5), from_s3=True)
